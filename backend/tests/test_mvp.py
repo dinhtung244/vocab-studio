@@ -58,6 +58,7 @@ def test_authz(client):
 
 def test_image_import_retry_and_confirm(client,monkeypatch,tmp_path):
     monkeypatch.chdir(tmp_path); id=create(client);p='/api/v1'
+    monkeypatch.setattr(main,'enrich_for_import',lambda rows: rows)
     b=io.BytesIO();Image.new('RGB',(20,20),'white').save(b,'PNG')
     def fail(_):raise RuntimeError('temporary failure')
     monkeypatch.setattr(main,'extract',fail)

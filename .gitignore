@@ -19,3 +19,6 @@ node_modules/
 *.log
 .coverage
 htmlcov/
+
+# Vercel project links and downloaded credentials remain local.
+.vercel/

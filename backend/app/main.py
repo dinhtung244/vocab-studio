@@ -8,6 +8,10 @@ from .security import current_user
 from .schemas import SetInput,WordInput,WordsInput,ProgressInput,QuizConfig,Submit
 from .learning import generate,evaluate,public_question,norm
 from .extraction import prepare_image,storage,extract
+from .examples import enrich_for_import
+from .stream_import import stream_document
+from .mcp_poc import router as mcp_poc_router
+from fastapi.responses import StreamingResponse
 from contextlib import asynccontextmanager
 
 @asynccontextmanager
@@ -15,6 +19,7 @@ async def lifespan(app):
     if DEMO: init_db()
     yield
 app=FastAPI(title='Vocab Studio API',lifespan=lifespan)
+app.include_router(mcp_poc_router)
 app.add_middleware(CORSMiddleware,allow_origins=[x.strip() for x in os.getenv('FRONTEND_ORIGINS','http://localhost:43127,http://127.0.0.1:43127').split(',') if x.strip()],allow_methods=['GET','POST','PUT','PATCH','DELETE','OPTIONS'],allow_headers=['Authorization','Content-Type'])
 P='/api/v1'
 
@@ -69,7 +74,7 @@ def remove_set(id:str,db=Depends(get_db),u=Depends(current_user)):
     s=owned_set(db,u,id,True)
     for d in db.scalars(select(Document).where(Document.set_id==id)):
         t=d.updated_at if d.updated_at.tzinfo else d.updated_at.replace(tzinfo=timezone.utc)
-        if d.status=='processing' and now()-t<timedelta(minutes=5):raise HTTPException(409,'Có ảnh đang được xử lý.')
+        if d.status in ('processing','enriching') and now()-t<timedelta(minutes=5):raise HTTPException(409,'Có ảnh đang được xử lý.')
         try: storage(d.storage_path,'DELETE')
         except Exception: raise HTTPException(502,'Không xóa được ảnh nguồn, hãy thử lại.')
     db.delete(s);db.commit();return {'ok':True}
@@ -98,6 +103,10 @@ def do_extract(db,d,data):
     try: result=extract(data);status='extracted';error=None
     except RuntimeError as e: result=None;status='failed';error=str(e)
     except Exception: result=None;status='failed';error='Không kết nối được AI; hãy thử lại.'
+    if status=='extracted':
+        try: result=enrich_for_import(result)
+        except Exception:
+            result=[{**row,'example_lookup':{'status':'unavailable','candidates':[]}} for row in result]
     d.status=status;d.extracted_data=result;d.error_message=error;db.commit();return dump(d)
 @app.post(P+'/sets/{id}/extractions')
 def upload(id:str,file:UploadFile=File(...),db=Depends(get_db),u=Depends(current_user)):
@@ -105,6 +114,16 @@ def upload(id:str,file:UploadFile=File(...),db=Depends(get_db),u=Depends(current
     try: storage(path,'POST',data)
     except Exception: raise HTTPException(502,'Không lưu được ảnh.')
     d=Document(id=docid,set_id=id,file_name=(file.filename or 'image')[:255],storage_path=path,status='processing'); db.add(d);db.commit();return do_extract(db,d,data)
+@app.post(P+'/sets/{id}/extractions/stream')
+def upload_stream(id:str,file:UploadFile=File(...),db=Depends(get_db),u=Depends(current_user)):
+    owned_set(db,u,id,True); data=prepare_image(file.file.read(3_500_001)); check_quota(db,u)
+    docid=uid();path=f'{u}/{docid}.jpg'
+    try: storage(path,'POST',data)
+    except Exception: raise HTTPException(502,'Không lưu được ảnh.')
+    d=Document(id=docid,set_id=id,file_name=(file.filename or 'image')[:255],storage_path=path,status='processing',extracted_data=[])
+    db.add(d);db.commit()
+    return StreamingResponse(stream_document(docid,data),media_type='application/x-ndjson',headers={'Cache-Control':'no-cache','X-Accel-Buffering':'no'})
+
 @app.get(P+'/sets/{id}/extractions')
 def docs(id:str,db=Depends(get_db),u=Depends(current_user)):
     owned_set(db,u,id);return [dump(d) for d in db.scalars(select(Document).where(Document.set_id==id).order_by(Document.created_at.desc()))]
@@ -113,7 +132,7 @@ def get_doc(id:str,db=Depends(get_db),u=Depends(current_user)):return dump(owned
 @app.post(P+'/extractions/{id}/retry')
 def retry_doc(id:str,db=Depends(get_db),u=Depends(current_user)):
     d=owned_doc(db,u,id,True); t=d.updated_at if d.updated_at.tzinfo else d.updated_at.replace(tzinfo=timezone.utc)
-    if d.status!='failed' and not(d.status=='processing' and now()-t>timedelta(minutes=5)):raise HTTPException(409,'Không thể retry ảnh này lúc này.')
+    if d.status not in ('failed','partial') and not(d.status in ('processing','enriching') and now()-t>timedelta(minutes=5)):raise HTTPException(409,'Không thể retry ảnh này lúc này.')
     check_quota(db,u)
     try:data=storage(d.storage_path,'GET')
     except Exception:raise HTTPException(502,'Không đọc được ảnh nguồn.')
@@ -121,12 +140,12 @@ def retry_doc(id:str,db=Depends(get_db),u=Depends(current_user)):
 @app.post(P+'/extractions/{id}/confirm')
 def confirm(id:str,body:WordsInput,db=Depends(get_db),u=Depends(current_user)):
     d=owned_doc(db,u,id,True)
-    if d.status!='extracted':raise HTTPException(409,'Draft đã được xử lý hoặc chưa sẵn sàng.')
+    if d.status not in ('extracted','partial'):raise HTTPException(409,'Draft đã được xử lý hoặc chưa sẵn sàng.')
     result=insert_words(db,d.set_id,body.items,d.id);d.status='confirmed';db.commit();return result
 @app.delete(P+'/extractions/{id}')
 def remove_doc(id:str,db=Depends(get_db),u=Depends(current_user)):
     d=owned_doc(db,u,id,True)
-    if d.status=='processing':
+    if d.status in ('processing','enriching'):
         t=d.updated_at if d.updated_at.tzinfo else d.updated_at.replace(tzinfo=timezone.utc)
         if now()-t<timedelta(minutes=5):raise HTTPException(409,'Ảnh đang xử lý.')
     try:storage(d.storage_path,'DELETE')

@@ -2,7 +2,7 @@ import os
 from datetime import datetime, timezone
 from uuid import uuid4
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, event, ForeignKey, JSON, String, Text, Integer, DateTime, Float, UniqueConstraint
+from sqlalchemy import create_engine, event, ForeignKey, JSON, String, Text, Integer, DateTime, Float, UniqueConstraint, inspect
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 from sqlalchemy.pool import NullPool
 
@@ -56,6 +56,7 @@ class Word(Base):
     part_of_speech:Mapped[str|None]=mapped_column(String(50),nullable=True)
     ipa:Mapped[str|None]=mapped_column(String(255),nullable=True)
     example:Mapped[str|None]=mapped_column(Text,nullable=True)
+    example_source:Mapped[dict|None]=mapped_column(JSON,nullable=True)
     note:Mapped[str|None]=mapped_column(Text,nullable=True)
     accepted_answers:Mapped[list]=mapped_column(JSON,default=list)
     position:Mapped[int]=mapped_column(Integer,default=0)
@@ -103,6 +104,14 @@ def init_db():
             c.exec_driver_sql('CREATE SCHEMA IF NOT EXISTS vocab_app')
             c.exec_driver_sql('REVOKE ALL ON SCHEMA vocab_app FROM PUBLIC')
     Base.metadata.create_all(engine)
+    migrate_example_source()
+
+def migrate_example_source():
+    schema=None if SQLITE else 'vocab_app'
+    if 'example_source' not in {c['name'] for c in inspect(engine).get_columns('vocabularies',schema=schema)}:
+        table='vocabularies' if SQLITE else 'vocab_app.vocabularies'
+        with engine.begin() as c:
+            c.exec_driver_sql(f'ALTER TABLE {table} ADD COLUMN example_source JSON')
 
 def get_db():
     with Session() as db: yield db

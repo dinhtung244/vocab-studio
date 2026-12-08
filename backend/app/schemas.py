@@ -1,18 +1,47 @@
 from typing import Literal, Any
-from pydantic import BaseModel, Field, ConfigDict, field_validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
+from urllib.parse import urlsplit
+from .examples import normalize_pos
 class Input(BaseModel):
     model_config=ConfigDict(str_strip_whitespace=True,extra='forbid')
 class SetInput(Input):
     title:str=Field(min_length=1,max_length=255)
     description:str|None=Field(None,max_length=5000)
+class ExampleSource(Input):
+    word:str=Field(max_length=255)
+    meaning_vi:str=Field(max_length=2000)
+    part_of_speech:str=Field(max_length=50)
+    sense_id:str=Field(max_length=50)
+    definition:str=Field(max_length=5000)
+    example:str=Field(max_length=2000)
+    method:Literal['automatic','llm_selected','manual_selection']
+    source_urls:list[str]=Field(default_factory=list,max_length=20)
+    license:str=Field(max_length=255)
+    @field_validator('source_urls')
+    @classmethod
+    def safe_sources(cls, urls):
+        if any(urlsplit(u).scheme!='https' or urlsplit(u).netloc!='en.wiktionary.org' for u in urls):
+            raise ValueError('Invalid dictionary source URL')
+        return urls
 class WordInput(Input):
     word:str=Field(min_length=1,max_length=255)
     meaning_vi:str=Field(min_length=1,max_length=2000)
     part_of_speech:str|None=Field(None,max_length=50)
     ipa:str|None=Field(None,max_length=255)
     example:str|None=Field(None,max_length=2000)
+    example_source:ExampleSource|None=None
     note:str|None=Field(None,max_length=2000)
     accepted_answers:list[str]=Field(default_factory=list,max_length=20)
+    @field_validator('part_of_speech')
+    @classmethod
+    def pos(cls, value): return normalize_pos(value)
+    @model_validator(mode='after')
+    def source_matches_content(self):
+        s=self.example_source
+        if s and (s.word.casefold()!=self.word.casefold() or s.meaning_vi!=self.meaning_vi
+                  or normalize_pos(s.part_of_speech)!=self.part_of_speech or s.example!=self.example):
+            self.example_source=None
+        return self
     @field_validator('accepted_answers')
     @classmethod
     def alternatives(cls,v):
